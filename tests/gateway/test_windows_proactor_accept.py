@@ -278,3 +278,77 @@ def test_listener_keeps_serving_after_a_client_resets_in_the_listen_queue():
 
     with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
         assert runner.run(scenario()) == b"ok"
+
+
+@pytest.mark.platforms("windows")
+@pytest.mark.skipif(not hasattr(asyncio, "ProactorEventLoop"), reason="Windows proactor only")
+@pytest.mark.parametrize(
+    "peer, route, frame, winerror, handled",
+    [
+        ("127.0.0.1", "/api/ws", 1001, 10054, True),
+        ("::1", "/api/ws", 1000, 10054, True),
+        ("127.0.0.1", "/api/ws", 1005, 10054, True),
+        ("127.0.0.1", "/api/ws", None, 10054, False),
+        ("127.0.0.1", "/api/ws", 1011, 10054, False),
+        ("192.0.2.1", "/api/ws", 1001, 10054, False),
+        ("127.0.0.1", "/other", 1001, 10054, False),
+        ("127.0.0.1", "/api/ws", 1001, 10053, False),
+    ],
+)
+def test_proactor_reset_during_websocket_shutdown(peer, route, frame, winerror, handled):
+    """An accepted transport left attached after shutdown() blocks Server.wait_closed()."""
+    from asyncio.proactor_events import _ProactorSocketTransport
+
+    class ResetSocket(socket.socket):
+        def shutdown(self, how):
+            raise ConnectionResetError(0, "injected shutdown failure", None, winerror)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        errors = []
+        loop.set_exception_handler(lambda _, context: errors.append(context))
+        install_proactor_accept_guard(loop)
+        server = await loop.create_server(asyncio.Protocol, "127.0.0.1", 0)
+        if not hasattr(server, "_clients"):
+            server.close()
+            pytest.skip("Requires asyncio.Server with tracked client transports")
+        lost = Mock()
+        sock = ResetSocket()
+        # Drive the real CPython callback without racing a kernel TCP reset.
+        transport = object.__new__(_ProactorSocketTransport)
+        transport._loop = loop
+        transport._extra = {"peername": (peer, 1234)}
+        transport._closing = True
+        transport._called_connection_lost = False
+        transport._protocol = SimpleNamespace(
+            scope={"type": "websocket", "path": route},
+            conn=SimpleNamespace(close_rcvd=SimpleNamespace(code=frame) if frame else None),
+            connection_lost=lost,
+        )
+        transport._sock = sock
+        transport._server = server
+        server._attach(transport)
+        try:
+            loop.call_soon(transport._call_connection_lost, None)
+            await asyncio.sleep(0)
+            server.close()
+            lost.assert_called_once_with(None)
+            if handled:
+                assert not errors
+                assert sock.fileno() == -1
+                assert transport not in server._clients
+                await asyncio.wait_for(server.wait_closed(), 1)
+                transport._call_connection_lost(None)
+                lost.assert_called_once_with(None)
+            else:
+                assert len(errors) == 1
+                assert errors[0]["exception"].winerror == winerror
+        finally:
+            if transport in server._clients:
+                server._detach(transport)
+            sock.close()
+            transport._sock = None
+            server.close()
+
+    with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
+        runner.run(scenario())
