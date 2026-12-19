@@ -263,7 +263,8 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
             def _log_context() -> None:
                 # The most useful line for "gateway keeps dying" tickets.
                 from gateway.shutdown_forensics import format_context_for_log
-                logger.warning("Shutdown context: %s", format_context_for_log(_shutdown_ctx))
+                log_context = logger.info if planned_stop or planned_takeover else logger.warning
+                log_context("Shutdown context: %s", format_context_for_log(_shutdown_ctx))
 
             def _diagnostic() -> None:
                 # Heavyweight (ps auxf, pstree, dmesg), detached so it finishes even if our cgroup is torn
