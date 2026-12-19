@@ -91,7 +91,7 @@ class GuardedAccept:
 
 
 def install_proactor_accept_guard(loop: asyncio.AbstractEventLoop) -> None:
-    """Wrap the loop's proactor accept once, if CPython exposes that hook."""
+    """Guard accept and local WebSocket teardown once on this proactor loop."""
     if not isinstance(loop, BaseProactorEventLoop):
         return
     proactor = getattr(loop, "_proactor", None)
@@ -101,3 +101,70 @@ def install_proactor_accept_guard(loop: asyncio.AbstractEventLoop) -> None:
     if not callable(accept) or isinstance(accept, GuardedAccept):
         return
     proactor.accept = GuardedAccept(loop, accept)
+    _install_ws_cleanup(loop)
+
+
+def _finish_ws_cleanup(loop, context):
+    """Complete CPython's interrupted shutdown only after a local WS close frame."""
+    exc = context.get("exception")
+    if not isinstance(exc, ConnectionResetError) or getattr(exc, "winerror", None) != 10054:
+        return False
+    if exc.__context__ is not None:
+        return False
+    from asyncio import proactor_events
+    import linecache
+
+    method = getattr(getattr(proactor_events, "_ProactorBasePipeTransport", None), "_call_connection_lost", None)
+    callback = getattr(context.get("handle"), "_callback", None)
+    if method is None or getattr(callback, "__func__", None) is not method:
+        return False
+    transport = callback.__self__
+    if not isinstance(transport, proactor_events._ProactorSocketTransport) or transport._loop is not loop:
+        return False
+    tb = exc.__traceback__
+    while tb is not None and tb.tb_frame.f_code is not method.__code__:
+        tb = tb.tb_next
+    if tb is None or tb.tb_frame.f_locals.get("self") is not transport:
+        return False
+    # Never treat protocol.connection_lost() failures as socket teardown.
+    if linecache.getline(method.__code__.co_filename, tb.tb_lineno).strip() != "self._sock.shutdown(socket.SHUT_RDWR)":
+        return False
+    # Older asyncio servers use a counter and _detach() without a transport.
+    server = getattr(transport, "_server", None)
+    if server is not None and not hasattr(server, "_clients"):
+        return False
+    if not transport.is_closing() or getattr(transport, "_called_connection_lost", True) or transport._sock is None:
+        return False
+    peer = transport.get_extra_info("peername")
+    protocol = transport.get_protocol()
+    scope = getattr(protocol, "scope", None)
+    if not peer or peer[0] not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        return False
+    if not isinstance(scope, dict) or scope.get("type") != "websocket" or scope.get("path") != "/api/ws":
+        return False
+    close = getattr(getattr(protocol, "conn", protocol), "close_rcvd", None)
+    if getattr(close, "code", None) not in (1000, 1001, 1005):
+        return False
+    # connection_lost has already run. Finish the remaining steps exactly once.
+    transport._sock.close()
+    transport._sock = None
+    if server is not None:
+        server._detach(transport)
+        transport._server = None
+    transport._called_connection_lost = True
+    logger.debug("Completed local WebSocket cleanup after peer reset (10054)")
+    return True
+
+
+def _install_ws_cleanup(loop):
+    previous = loop.get_exception_handler()
+
+    def handler(current, context):
+        if _finish_ws_cleanup(current, context):
+            return
+        if previous is not None:
+            previous(current, context)
+        else:
+            current.default_exception_handler(context)
+
+    loop.set_exception_handler(handler)
